@@ -20,6 +20,8 @@ import {
   type XdccResponse,
   type DccAccept,
   isPrivateAddress,
+  isDialableHost,
+  chooseAdvertisedAddress,
   publicAddressFor,
   parsePackRequest,
   buildDccResume,
@@ -68,8 +70,9 @@ import { Launch } from './Launch.js';
 import { connectionStatus, connectionStatusText } from './network-status.js';
 import { CreateChannel, createChannelLines } from './CreateChannel.js';
 import { ListPrompt } from './ListPrompt.js';
+import { type FailedSender, SenderFailedPrompt } from './SenderFailedPrompt.js';
 import { describeWait, listReadiness } from './list-guard.js';
-import { readSecret } from './secrets.js';
+import { forgetSecret, readSecret } from './secrets.js';
 import { BanDialog, KickDialog } from './MemberDialogs.js';
 import { MemberList } from './MemberList.js';
 import { MessageList } from './MessageList.js';
@@ -116,6 +119,7 @@ import {
 } from './member-actions.js';
 import {
   type Notifier,
+  arrivedSince,
   buildNotification,
   createWebNotifier,
   shouldNotify,
@@ -130,6 +134,9 @@ import {
   classifyDccReoffer,
   matchPendingRequest,
   networkForHost,
+  isBlockedSender,
+  newlyFailedOffers,
+  senderKey,
   sameFilename,
   draftFor,
   isTransferInFlight,
@@ -908,7 +915,11 @@ export function Marmotter({
   // no reason.
   const logFormat = view.logging.format;
   const logPath = view.logging.path;
-  const profileNames = registry.profiles;
+  // A ref, not the map itself: the registry hands back a new map whenever a
+  // profile changes, and the store outlives many of them. Closing over this
+  // render's map would leave every network added afterwards unresolvable.
+  const profileNames = useRef(registry.profiles);
+  profileNames.current = registry.profiles;
 
   useEffect(() => {
     if (createLogStore === undefined) {
@@ -926,7 +937,7 @@ export function Marmotter({
       // back to the network it belongs to; a folder whose network has since
       // been removed resolves to nothing rather than to a guess.
       networkIdFor: (name) => {
-        for (const [id, profile] of profileNames) {
+        for (const [id, profile] of profileNames.current) {
           if (profile.name === name) {
             return id;
           }
@@ -949,10 +960,6 @@ export function Marmotter({
     return () => {
       live = false;
     };
-    // `profileNames` is read inside the resolver, which is called later rather
-    // than now; rebuilding the store whenever a profile changes would discard
-    // pending writes for a name lookup that is already current by then.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [createLogStore, logFormat, logPath, toast]);
 
   // The policy a network follows: its own where it carries one, the global one
@@ -1091,6 +1098,10 @@ export function Marmotter({
   // Unread, highlight, and notification tracking. Watching the tail of each
   // buffer rather than every message keeps this out of the reducer, where a
   // "have I read this" question does not belong.
+  //
+  // The tail, not just the last line: lines that arrive in one read off the
+  // socket land in one render, and looking at the newest alone let a mention
+  // with anything said after it go by unhighlighted and unannounced.
   useEffect(() => {
     for (const state of networks) {
       for (const [key, channel] of [...state.channels, ...state.queries]) {
@@ -1110,27 +1121,43 @@ export function Marmotter({
         const mentions = (text: string): boolean =>
           isHighlight(text, state.nick, view.appearance.highlightWords);
 
-        if (newest.kind === 'privmsg' && !watching) {
-          view.noteActivity(ref, mentions(newest.text));
+        // First sight of a conversation is not news, whatever is in it: only its
+        // newest line counts towards unread, and nothing is announced.
+        const arrived =
+          previous === undefined ? [newest] : arrivedSince(channel.messages, previous);
+        for (const message of arrived) {
+          if (message.kind === 'privmsg' && !watching) {
+            view.noteActivity(ref, mentions(message.text));
+          }
         }
-
-        // First sight of a conversation is not news, whatever is in it.
         if (previous === undefined) {
           continue;
         }
 
-        const reason = shouldNotify({
-          message: newest,
-          network: state,
-          ref,
-          watching: watching && windowIsFocused(),
-          enabled: view.appearance.notificationsEnabled,
-          isHighlight: mentions,
-        });
-        if (reason !== undefined) {
-          const request = buildNotification(reason, newest, state, ref);
+        // One notification per conversation per batch, for the latest line that
+        // warrants one: a burst should not become a stack of them.
+        let request: ReturnType<typeof buildNotification> | undefined;
+        for (let index = arrived.length - 1; index >= 0 && request === undefined; index -= 1) {
+          const message = arrived[index];
+          if (message === undefined) {
+            continue;
+          }
+          const reason = shouldNotify({
+            message,
+            network: state,
+            ref,
+            watching: watching && windowIsFocused(),
+            enabled: view.appearance.notificationsEnabled,
+            isHighlight: mentions,
+          });
+          if (reason !== undefined) {
+            request = buildNotification(reason, message, state, ref);
+          }
+        }
+        if (request !== undefined) {
+          const pending = request;
           if (permission.current === true) {
-            platformNotifier.show(request);
+            platformNotifier.show(pending);
           } else if (permission.current === undefined && !asking.current) {
             // Asked once, lazily. A burst of messages must not turn into a
             // stack of permission prompts.
@@ -1139,7 +1166,7 @@ export function Marmotter({
               permission.current = granted;
               asking.current = false;
               if (granted) {
-                platformNotifier.show(request);
+                platformNotifier.show(pending);
               }
             });
           }
@@ -1366,10 +1393,13 @@ export function Marmotter({
     });
     // A password for a network nobody has any more is left in the keychain
     // otherwise, which is somebody's credential outliving their decision to
-    // delete it.
-    if (profile !== undefined && secrets !== undefined) {
+    // delete it. The same goes for the copy held in memory for this session.
+    if (profile !== undefined) {
       for (const ref of secretRefsOf(profile)) {
-        void secrets.forget(ref).catch(() => {});
+        forgetSecret(ref);
+        if (secrets !== undefined) {
+          void secrets.forget(ref).catch(() => {});
+        }
       }
     }
   };
@@ -1539,6 +1569,80 @@ export function Marmotter({
         // not set, which is the honest state. Nothing to interrupt anyone with.
       });
   }, [dcc, defaultFolder, picker]);
+
+  /**
+   * The question after a download fails: clear that sender's files, block it,
+   * or leave the list alone.
+   *
+   * Watched from the list rather than raised at each place a transfer can fail,
+   * because there are a dozen of those and the rule is the same for all of
+   * them: a row that was on its way and is now failed, through no fault of this
+   * device. One sender is asked about at a time, each at most once a session —
+   * a bot that fails ten packs is one question, and "keep them" is an answer
+   * that should stick rather than come back with the next failure.
+   */
+  const [failedSender, setFailedSender] = useState<FailedSender | undefined>(undefined);
+  const failedQueue = useRef<FailedSender[]>([]);
+  const askedSenders = useRef(new Set<string>());
+  // Mirrors the state, so the store listener can tell whether a question is
+  // already up without a state updater that has side effects.
+  const showingFailed = useRef(false);
+  const showNextFailed = useCallback((): void => {
+    const next = failedQueue.current.shift();
+    showingFailed.current = next !== undefined;
+    setFailedSender(next);
+  }, []);
+
+  useEffect(
+    () =>
+      useView.subscribe((state, previous) => {
+        const failed = newlyFailedOffers(previous.dccOffers, state.dccOffers);
+        if (failed.length === 0) {
+          return;
+        }
+        for (const row of failed) {
+          const key = senderKey(row);
+          if (askedSenders.current.has(key)) {
+            continue;
+          }
+          askedSenders.current.add(key);
+          failedQueue.current.push({
+            networkId: row.networkId,
+            networkName: row.networkName,
+            nick: row.from,
+            filename: row.filename,
+            error: row.error,
+          });
+        }
+        if (!showingFailed.current) {
+          showNextFailed();
+        }
+      }),
+    [showNextFailed],
+  );
+
+  const answerFailedSender = (answer: 'keep' | 'remove' | 'block'): void => {
+    const sender = failedSender;
+    if (sender !== undefined && answer === 'remove') {
+      useView.getState().removeDccOffersFrom(sender.networkId, sender.nick);
+    } else if (sender !== undefined && answer === 'block') {
+      useView.getState().blockDccSender({
+        networkId: sender.networkId,
+        networkName: sender.networkName,
+        nick: sender.nick,
+      });
+      toast(
+        `Blocked ${sender.nick}. Its offers won't be listed. Unblock it in Settings, under Advanced.`,
+      );
+    }
+    // Whatever was waiting behind this one, less any sender now blocked: its
+    // rows are gone, so there is nothing left to ask about.
+    const { blockedSenders } = useView.getState().userOptions;
+    failedQueue.current = failedQueue.current.filter(
+      (entry) => !isBlockedSender(blockedSenders, entry.networkId, entry.nick),
+    );
+    showNextFailed();
+  };
 
   /**
    * Says how a download got on, unless the file list is already saying it.
@@ -1749,9 +1853,11 @@ export function Marmotter({
     ): void => {
       const folder = useView.getState().userOptions.downloadFolder;
       if (dcc === undefined || folder === undefined) {
-        useView
-          .getState()
-          .setDccOfferStatus(offerId, { status: 'failed', error: 'No download folder is set.' });
+        useView.getState().setDccOfferStatus(offerId, {
+          status: 'failed',
+          error: 'No download folder is set.',
+          localFault: true,
+        });
         toast('Choose a download folder first.', 'error');
         return;
       }
@@ -1860,6 +1966,7 @@ export function Marmotter({
             folder === undefined
               ? 'No download folder is set.'
               : "Marmotter can't accept a reverse transfer on this device.",
+          localFault: true,
         });
         return;
       }
@@ -1868,56 +1975,91 @@ export function Marmotter({
         useView.getState().setDccOfferStatus(offerId, {
           status: 'failed',
           error: `Marmotter is no longer connected to ${source.from}'s network.`,
+          localFault: true,
         });
         return;
       }
 
-      cancelledOffers.current.delete(offerId);
-      useView.getState().setDccOfferStatus(offerId, {
-        status: 'downloading',
-        filename: source.filename,
-        host: source.host,
-      });
-
-      const transfer: DccTransfer = receive.call(
-        dcc,
-        {
-          host: source.host,
+      const start = (serverSeen: string | undefined): void => {
+        cancelledOffers.current.delete(offerId);
+        useView.getState().setDccOfferStatus(offerId, {
+          status: 'downloading',
           filename: source.filename,
-          folder,
-          ...(source.size === undefined ? {} : { size: source.size }),
-          ...(source.turbo === undefined ? {} : { turbo: source.turbo }),
-          ...(source.resumeFrom === undefined ? {} : { resumeFrom: source.resumeFrom }),
-        },
-        (address, port) => {
-          const advertised = useView.getState().userOptions.dccAddress ?? address;
-          if (advertised === undefined || advertised === '') {
-            cancelledOffers.current.add(offerId);
-            transfer.cancel();
-            useView.getState().setDccOfferStatus(offerId, {
-              status: 'failed',
-              error:
-                "Marmotter couldn't work out an address to give the sender. Set one under Settings.",
-            });
-            return;
-          }
-          session.send(
-            `PRIVMSG ${source.from} :${encodeCtcp(
-              'DCC',
-              buildPassiveAccept({
-                filename: source.filename,
-                host: advertised,
-                port,
-                token: source.token,
-                ...(source.size === undefined ? {} : { size: source.size }),
-              }),
-            )}`,
-          );
-        },
-        (received, total) => useView.getState().setDccOfferProgress(offerId, received, total),
-      );
+          host: source.host,
+        });
 
-      trackTransfer(offerId, source.filename, transfer);
+        const transfer: DccTransfer = receive.call(
+          dcc,
+          {
+            host: source.host,
+            filename: source.filename,
+            folder,
+            ...(source.size === undefined ? {} : { size: source.size }),
+            ...(source.turbo === undefined ? {} : { turbo: source.turbo }),
+            ...(source.resumeFrom === undefined ? {} : { resumeFrom: source.resumeFrom }),
+          },
+          (address, port) => {
+            const choice = chooseAdvertisedAddress({
+              configured: useView.getState().userOptions.dccAddress,
+              serverSeen,
+              local: address,
+              peer: source.host,
+            });
+            if ('refused' in choice) {
+              // Never a private address to a sender outside our network: that is
+              // the misreport that has a bot dial 192.168.x.x and time out.
+              cancelledOffers.current.add(offerId);
+              transfer.cancel();
+              useView.getState().setDccOfferStatus(offerId, {
+                status: 'failed',
+                error:
+                  choice.local === undefined
+                    ? "Marmotter couldn't work out an address to give the sender. Put your public address in Settings, under Advanced."
+                    : `This device's address is ${choice.local}, which only works on your own network, and the server didn't say your public one. Put your public address in Settings, under Advanced, and forward the port on your router.`,
+                localFault: true,
+              });
+              return;
+            }
+            const advertised = choice.address;
+            session.send(
+              `PRIVMSG ${source.from} :${encodeCtcp(
+                'DCC',
+                buildPassiveAccept({
+                  filename: source.filename,
+                  host: advertised,
+                  port,
+                  token: source.token,
+                  ...(source.size === undefined ? {} : { size: source.size }),
+                }),
+              )}`,
+            );
+          },
+          (received, total) => useView.getState().setDccOfferProgress(offerId, received, total),
+        );
+
+        trackTransfer(offerId, source.filename, transfer);
+      };
+
+      // Where the server sees us, which behind a router is the public address
+      // the sender needs. Usually a hostname rather than an address, so it is
+      // looked up first; a cloak cannot be, and is left for
+      // `chooseAdvertisedAddress` to pass over.
+      const ownHost = registry.networks.get(source.networkId)?.ownHost;
+      const needsLookup =
+        useView.getState().userOptions.dccAddress === undefined &&
+        ownHost !== undefined &&
+        isDialableHost(ownHost) &&
+        !/^[\d.]+$/.test(ownHost) &&
+        !ownHost.includes(':') &&
+        dcc.resolveAddress !== undefined;
+      if (needsLookup) {
+        void dcc
+          .resolveAddress?.(ownHost)
+          .catch(() => undefined)
+          .then((resolved) => start(resolved));
+      } else {
+        start(ownHost);
+      }
     },
     [dcc, registry, trackTransfer],
   );
@@ -2592,6 +2734,9 @@ export function Marmotter({
           send.token === undefined
             ? 'The bot sent a reverse transfer with nothing to identify it by.'
             : "The bot sent a reverse transfer, which Marmotter can't accept on this device.",
+        // Only the second is this device's doing; an offer with no token is the
+        // bot's.
+        ...(send.token === undefined ? {} : { localFault: true }),
       });
     };
     const fetchInto = (offerId: string): void => {
@@ -2927,11 +3072,22 @@ export function Marmotter({
   // minute and a half comes back as "unknown command", which is what the server
   // said and not what it meant, and passing that on teaches somebody that the
   // feature is broken rather than that it is early.
-  const askForList = (networkId: string, pattern?: string): void => {
+  //
+  // The gate is a guess about somebody else's server, though, and some networks
+  // answer far sooner. So the notice offers "Try anyway", which sends the same
+  // request past the wait — only once signed in, since before that there is
+  // nobody to ask.
+  const askForList = (networkId: string, pattern?: string, force = false): void => {
     const state = registry.networks.get(networkId);
     const readiness = listReadiness(state ?? { registeredAt: undefined });
-    if (!readiness.ready) {
-      toast(describeWait(state?.name ?? 'This network', readiness.waitSeconds), 'error');
+    if (!readiness.ready && !force) {
+      toast(
+        describeWait(state?.name ?? 'This network', readiness.waitSeconds),
+        'error',
+        state?.registeredAt === undefined
+          ? undefined
+          : { label: 'Try anyway', onSelect: () => askForList(networkId, pattern, true) },
+      );
       return;
     }
     if (pattern !== undefined && pattern !== '') {
@@ -3480,6 +3636,7 @@ export function Marmotter({
           onCtcpChange={view.updateCtcp}
           userOptions={view.userOptions}
           onUserOptionsChange={view.updateUserOptions}
+          onUnblockSender={view.unblockDccSender}
           {...(identity === undefined
             ? {}
             : { identity: { nick: identity.nick, onEdit: () => setSettingUp(true) } })}
@@ -3862,6 +4019,13 @@ export function Marmotter({
           }}
         />
       )}
+
+      <SenderFailedPrompt
+        sender={failedSender}
+        onKeep={() => answerFailedSender('keep')}
+        onRemove={() => answerFailedSender('remove')}
+        onBlock={() => answerFailedSender('block')}
+      />
 
       {creatingNetwork === undefined ? null : (
         <CreateChannel
