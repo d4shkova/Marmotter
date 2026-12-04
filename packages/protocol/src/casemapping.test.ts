@@ -117,3 +117,16 @@ describe('TargetMap', () => {
     expect(map.delete('nope')).toBe(false);
   });
 });
+
+describe('folding without work to do', () => {
+  it('hands back the same string when nothing needs folding', () => {
+    const name = '#already-lower{}|~';
+    expect(fold(name, 'rfc1459')).toBe(name);
+  });
+
+  it('folds every character each mapping covers', () => {
+    expect(fold('AZ[\\]^', 'rfc1459')).toBe('az{|}~');
+    expect(fold('AZ[\\]^', 'rfc1459-strict')).toBe('az{|}^');
+    expect(fold('AZ[\\]^', 'ascii')).toBe('az[\\]^');
+  });
+});

@@ -375,13 +375,20 @@ export function parseXdccRequest(text: string): XdccRequest | undefined {
   const scheme = (url[1] ?? '').toLowerCase();
   const host = url[2] ?? '';
   const portText = url[3];
-  const path = decodeURIComponent(url[4] ?? '').trim();
+  const path = safeDecode(url[4] ?? '').trim();
   const flags = (url[5] ?? '').toLowerCase();
   const tls = scheme === 'ircs' || flags.includes('needssl') || flags.includes('needtls');
   const port = portText === undefined ? undefined : Number(portText);
   // A path of `,isnick` names a person rather than a channel; anything else is
   // a channel, whether or not the link bothered with the `#`.
-  const channel = path === '' || flags.includes('isnick') ? undefined : addChannelPrefix(path);
+  //
+  // A name that could not be a channel is dropped rather than joined. The link
+  // is pasted from a web page, and an escaped line break in it would otherwise
+  // become a second command sent on the person's behalf.
+  const channel =
+    path === '' || flags.includes('isnick') || !CHANNEL_NAME.test(path)
+      ? undefined
+      : addChannelPrefix(path);
 
   return {
     nick,
@@ -393,6 +400,27 @@ export function parseXdccRequest(text: string): XdccRequest | undefined {
     ...(tls ? { tls } : {}),
     ...(channel === undefined ? {} : { channel }),
   };
+}
+
+/**
+ * What a channel name may contain: anything but a space, a comma, a BEL, or a
+ * control character. RFC 2812 forbids the first three; the rest would end or
+ * corrupt the line it is sent on.
+ */
+// eslint-disable-next-line no-control-regex
+const CHANNEL_NAME = /^[^\s,\x00-\x1f\x7f]+$/;
+
+/**
+ * `decodeURIComponent` that gives the text back unchanged where it is not
+ * valid percent-encoding — `100%` is a thing people write — rather than
+ * throwing. Nothing in this package throws on malformed input.
+ */
+function safeDecode(text: string): string {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return text;
+  }
 }
 
 /** Adds the `#` an `irc://` link is allowed to leave off its channel. */

@@ -125,7 +125,14 @@ pub struct Connection {
 impl Connection {
     /// Queues one line. The CRLF terminator is appended here, so no caller can
     /// forget it and no caller can inject a second message by including one.
+    ///
+    /// A line containing CR, LF or NUL is refused rather than sent: any of them
+    /// would end the message early and have the server read what follows as a
+    /// command of its own.
     pub fn send(&self, line: &str) -> Result<()> {
+        if line.bytes().any(|byte| matches!(byte, b'\r' | b'\n' | 0)) {
+            return Err(TransportError::InvalidLine);
+        }
         let mut bytes = Vec::with_capacity(line.len() + 2);
         bytes.extend_from_slice(line.as_bytes());
         bytes.extend_from_slice(b"\r\n");
@@ -371,6 +378,15 @@ mod tests {
         let (mut connection, _events) = connect(plaintext(address)).await.unwrap();
         connection.disconnect();
         connection.disconnect();
+    }
+
+    #[tokio::test]
+    async fn refuses_a_line_that_would_smuggle_a_second_command() {
+        let address = echo_server().await;
+        let (connection, _events) = connect(plaintext(address)).await.unwrap();
+        for line in ["PRIVMSG #a :hi\r\nQUIT", "JOIN #a\nPART #a", "NICK a\0b"] {
+            assert_eq!(connection.send(line), Err(TransportError::InvalidLine));
+        }
     }
 
     #[tokio::test]

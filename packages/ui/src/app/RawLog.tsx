@@ -1,5 +1,6 @@
 import type { NetworkState } from '@marmotter/client';
-import { type ReactNode, useMemo, useState } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
+import { type ReactNode, useMemo, useRef, useState } from 'react';
 import { cn } from '../lib/cn.js';
 import { Button } from '../primitives/Button.js';
 import { EmptyState } from '../primitives/EmptyState.js';
@@ -53,6 +54,20 @@ export function RawLog({ network, onCopy, className }: RawLogProps): ReactNode {
     );
   }, [network.rawLog, filter, direction]);
 
+  // Virtualized like the message list: two thousand rows, each re-rendered on
+  // every line that arrives, was the cost of leaving this tab open.
+  const scroller = useRef<HTMLDivElement | null>(null);
+  const virtualizer = useVirtualizer({
+    count: lines.length,
+    getScrollElement: () => scroller.current,
+    estimateSize: () => 18,
+    getItemKey: (index) => {
+      const line = lines[index];
+      return line?.seq ?? index;
+    },
+    overscan: 20,
+  });
+
   const copyAll = (): void => {
     onCopy?.(
       lines
@@ -95,26 +110,46 @@ export function RawLog({ network, onCopy, className }: RawLogProps): ReactNode {
           }
         />
       ) : (
-        <ol className="flex-1 overflow-auto px-4 py-2 font-mono text-caption-1">
-          {lines.map((line, index) => (
-            // Raw lines repeat verbatim and have no id; position is identity.
-            <li key={index} className="flex gap-2 py-px whitespace-pre-wrap">
-              <span className="shrink-0 tabular-nums text-[var(--label-quaternary)]">
-                {formatTime(line.at, true)}
-              </span>
-              <span
-                aria-label={line.direction === 'in' ? 'Received' : 'Sent'}
-                className={cn(
-                  'shrink-0',
-                  line.direction === 'in' ? 'text-[var(--label-tertiary)]' : 'text-[var(--accent)]',
-                )}
-              >
-                {line.direction === 'in' ? '<<' : '>>'}
-              </span>
-              <span className="break-all text-[var(--label-secondary)]">{visible(line.line)}</span>
-            </li>
-          ))}
-        </ol>
+        <div
+          ref={scroller}
+          className="min-h-0 flex-1 overflow-auto px-4 py-2 font-mono text-caption-1"
+        >
+          <ol style={{ height: virtualizer.getTotalSize(), position: 'relative', width: '100%' }}>
+            {virtualizer.getVirtualItems().map((item) => {
+              const line = lines[item.index];
+              if (line === undefined) {
+                return null;
+              }
+              return (
+                <li
+                  key={item.key}
+                  ref={virtualizer.measureElement}
+                  data-index={item.index}
+                  className="absolute inset-x-0 top-0 flex gap-2 py-px whitespace-pre-wrap"
+                  style={{ transform: `translateY(${item.start}px)` }}
+                >
+                  <span className="shrink-0 tabular-nums text-[var(--label-quaternary)]">
+                    {formatTime(line.at, true)}
+                  </span>
+                  <span
+                    aria-label={line.direction === 'in' ? 'Received' : 'Sent'}
+                    className={cn(
+                      'shrink-0',
+                      line.direction === 'in'
+                        ? 'text-[var(--label-tertiary)]'
+                        : 'text-[var(--accent)]',
+                    )}
+                  >
+                    {line.direction === 'in' ? '<<' : '>>'}
+                  </span>
+                  <span className="break-all text-[var(--label-secondary)]">
+                    {visible(line.line)}
+                  </span>
+                </li>
+              );
+            })}
+          </ol>
+        </div>
       )}
     </div>
   );

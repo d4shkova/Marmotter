@@ -235,3 +235,23 @@ describe('parsePackRequest', () => {
     expect(parsePackRequest('send #26')).toBeUndefined();
   });
 });
+
+describe('a pasted link that is not what it seems', () => {
+  it('does not turn an escaped line break into a second command', () => {
+    const request = parseXdccRequest('irc://irc.x.net/%23a%0D%0AQUIT /msg Bot xdcc send #1');
+    expect(request).toEqual({ nick: 'Bot', pack: 1, host: 'irc.x.net' });
+  });
+
+  it('drops a channel with an escaped space or comma in it', () => {
+    // `JOIN #a 0` would send 0 as a key, and `JOIN #a,0` leaves every channel.
+    for (const escape of ['%20', '%2C']) {
+      const request = parseXdccRequest(`irc://irc.x.net/%23a${escape}0 /msg Bot xdcc send #1`);
+      expect(request?.channel).toBeUndefined();
+    }
+  });
+
+  it('reads a link with a stray percent sign rather than throwing', () => {
+    expect(() => parseXdccRequest('irc://irc.x.net/100%zz /msg Bot xdcc send #1')).not.toThrow();
+    expect(parseXdccRequest('irc://irc.x.net/100%zz /msg Bot xdcc send #1')?.pack).toBe(1);
+  });
+});

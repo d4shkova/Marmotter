@@ -278,14 +278,22 @@ export function sanitizeDccFilename(name: string): string {
   const cleaned = base
     // Control characters, NUL and the ones Windows forbids in a name.
     // eslint-disable-next-line no-control-regex
-    .replace(/[\u0000-\u001f<>:"/\\|?*]/g, '')
-    .trim();
+    .replace(/[\u0000-\u001f\u007f-\u009f<>:"/\\|?*]/g, '')
+    .trim()
+    // Windows drops a trailing dot or space from a name as it creates the
+    // file, so `name.` would land somewhere other than where it was asked for.
+    .replace(/[. ]+$/, '');
 
-  if (cleaned === '' || cleaned === '.' || cleaned === '..') {
+  if (cleaned === '') {
     return 'download';
   }
-  return cleaned;
+  // A device name opens the device rather than a file on Windows, whatever
+  // extension follows it — `CON.txt` is the console. Prefixed so it is a file.
+  return WINDOWS_DEVICE.test(cleaned) ? `_${cleaned}` : cleaned;
 }
+
+/** `CON`, `PRN`, `AUX`, `NUL`, `COM0`–`COM9` and `LPT0`–`LPT9`, with or without an extension. */
+const WINDOWS_DEVICE = /^(?:con|prn|aux|nul|com\d|lpt\d)(?:\..*)?$/i;
 
 /**
  * The reply that answers a passive (reverse) offer.

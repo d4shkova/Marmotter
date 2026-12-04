@@ -520,6 +520,22 @@ async fn stream_to_file<S: AsyncRead + AsyncWrite + Unpin>(
                 .open(target)
                 .await
                 .map_err(|error| TransportError::Network(error.to_string()))?;
+            // A sender that agrees to continue from further than we got would
+            // have the gap filled with zeros and the file finished corrupt,
+            // with nothing on screen to say so. Refused instead, and the part
+            // emptied so the next attempt starts the file from the beginning.
+            let on_disk = handle
+                .metadata()
+                .await
+                .map_err(|error| TransportError::Network(error.to_string()))?
+                .len();
+            if position > on_disk {
+                let _ = handle.set_len(0).await;
+                return Err(TransportError::Network(format!(
+                    "the sender offered to continue from byte {position}, but only {on_disk} \
+                     had arrived; the next attempt starts the file again"
+                )));
+            }
             handle
                 .set_len(position)
                 .await
@@ -621,12 +637,33 @@ pub fn sanitize_filename(name: &str) -> String {
             !character.is_control() && !matches!(character, '<' | '>' | ':' | '"' | '|' | '?' | '*')
         })
         .collect::<String>();
-    let trimmed = base.trim();
+    // Windows drops a trailing dot or space as it creates a file, so `name.`
+    // would land somewhere other than where it was asked for.
+    let trimmed = base.trim().trim_end_matches(['.', ' ']);
 
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+    if trimmed.is_empty() {
         "download".to_owned()
+    } else if is_windows_device(trimmed) {
+        // A device name opens the device rather than a file on Windows,
+        // whatever extension follows it: `CON.txt` is the console.
+        format!("_{trimmed}")
     } else {
         trimmed.to_owned()
+    }
+}
+
+/// `CON`, `PRN`, `AUX`, `NUL`, `COM0`–`COM9` and `LPT0`–`LPT9`, with or without
+/// an extension. Mirrors `WINDOWS_DEVICE` in `packages/protocol`.
+fn is_windows_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_lowercase();
+    match stem.as_str() {
+        "con" | "prn" | "aux" | "nul" => true,
+        _ => {
+            let bytes = stem.as_bytes();
+            bytes.len() == 4
+                && (stem.starts_with("com") || stem.starts_with("lpt"))
+                && bytes[3].is_ascii_digit()
+        }
     }
 }
 
@@ -892,6 +929,49 @@ mod tests {
         assert_eq!(path, folder.path().join("big.bin"));
         assert_eq!(std::fs::read(&path).unwrap(), b"first-halfsecond-half");
         assert!(!folder.path().join("big.bin.part").exists());
+    }
+
+    #[tokio::test]
+    async fn refuses_to_continue_from_beyond_what_arrived() {
+        // Zero-filling the gap would finish a corrupt file with nothing on
+        // screen to say so.
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("g.bin.part"), b"short").unwrap();
+
+        let port = serve(b"tail".to_vec()).await;
+        let outcome = download(
+            DownloadOptions {
+                host: "127.0.0.1".to_owned(),
+                port,
+                size: Some(100),
+                filename: "g.bin".to_owned(),
+                folder: folder.path().to_path_buf(),
+                cancel: None,
+                secure: false,
+                turbo: false,
+                resume_from: Some(50),
+                timeout: Duration::from_secs(5),
+            },
+            |_, _| {},
+        )
+        .await;
+
+        assert!(outcome.is_err());
+        assert!(!folder.path().join("g.bin").exists());
+        // Emptied, so the next attempt asks for the whole file.
+        assert_eq!(plan_target(folder.path(), "g.bin").resumable, 0);
+    }
+
+    #[test]
+    fn sanitize_keeps_windows_device_names_and_trailing_dots_out() {
+        assert_eq!(sanitize_filename("CON"), "_CON");
+        assert_eq!(sanitize_filename("nul.txt"), "_nul.txt");
+        assert_eq!(sanitize_filename("com1.tar.gz"), "_com1.tar.gz");
+        assert_eq!(sanitize_filename("LPT9"), "_LPT9");
+        assert_eq!(sanitize_filename("console.log"), "console.log");
+        assert_eq!(sanitize_filename("com10"), "com10");
+        assert_eq!(sanitize_filename("movie.mkv. . "), "movie.mkv");
+        assert_eq!(sanitize_filename("..."), "download");
     }
 
     #[tokio::test]

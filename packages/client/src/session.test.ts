@@ -403,6 +403,7 @@ describe('the raw log', () => {
       at: now(),
       direction: 'out',
       line: 'CAP LS 302',
+      seq: 1,
     });
     expect(log.some((entry) => entry.direction === 'in' && entry.line.includes('001'))).toBe(true);
   });

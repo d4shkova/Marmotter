@@ -42,6 +42,14 @@ import type {
   Transport,
   Unsubscribe,
 } from '@marmotter/shared';
+import {
+  CTCP_REPLY_CONTROL,
+  DEFAULT_FLOOD_CONTROL,
+  type FloodControl,
+  TokenBucket,
+  isPriorityLine,
+  isSendableLine,
+} from './flood.js';
 import { type Keepalive, createKeepalive } from './keepalive.js';
 import { type StopWatching, watchLiveness } from './liveness.js';
 import { Listeners } from './transport/listeners.js';
@@ -57,7 +65,7 @@ import {
   removeFromNotify,
   resyncNotify,
 } from './state/notify.js';
-import { derivedId, insertMessage } from './state/messages.js';
+import { appendNotice, derivedId, insertMessage } from './state/messages.js';
 import {
   type Effect,
   type ReduceContext,
@@ -103,6 +111,11 @@ export interface SessionOptions {
   readonly keepaliveIdleMs?: number;
   /** How long to wait for any answer before calling the connection dead. */
   readonly keepaliveTimeoutMs?: number;
+  /**
+   * Outgoing pacing. Omitted means {@link DEFAULT_FLOOD_CONTROL}; `false`
+   * sends everything at once, which is what a scripted transcript wants.
+   */
+  readonly floodControl?: FloodControl | false;
 }
 
 /** Something the session did that the interface may want to react to. */
@@ -311,12 +324,31 @@ export function createSession(options: SessionOptions): Session {
 
   let ctcpPolicy: CtcpPolicy = options.ctcp ?? DEFAULT_CTCP_POLICY;
 
+  // Real time rather than the injected clock, which tests freeze for stable
+  // timestamps: pacing has to see time pass, and fake timers move this too.
+  const clock = (): number => Date.now();
+  /** Paces ordinary outgoing lines; undefined when pacing is switched off. */
+  const gate =
+    options.floodControl === false
+      ? undefined
+      : new TokenBucket(options.floodControl ?? DEFAULT_FLOOD_CONTROL, clock);
+  /**
+   * Answers to CTCP requests, limited on their own: a burst of requests aimed
+   * at a channel is a known way to flood its members off the network, and the
+   * answers are what would do it.
+   */
+  const ctcpBudget = new TokenBucket(CTCP_REPLY_CONTROL, clock);
+  /** Lines waiting for their turn, oldest first. */
+  let queue: string[] = [];
+  let drainTimer: ReturnType<typeof setTimeout> | undefined;
+
   // Rebuilt per message rather than captured once, so a policy change takes
   // effect on the next request instead of the next connection.
   const contextNow = (): ReduceContext => ({
     altNicks: profile.identity.altNicks,
     wantsSasl: configuredMechanism(profile) !== undefined,
     ctcp: ctcpPolicy,
+    allowCtcpReply: () => ctcpBudget.take(),
     now,
   });
 
@@ -329,6 +361,11 @@ export function createSession(options: SessionOptions): Session {
   let destroyed = false;
   /** The WHOIS poll, on networks with neither MONITOR nor WATCH. */
   let pollTimer: ReturnType<typeof setInterval> | undefined;
+
+  /** Lines refused for carrying a line break, for their notices' ids. */
+  let refusals = 0;
+  /** How many raw lines this session has recorded, for their identity. */
+  let rawSeq = 0;
 
   /** A pending announcement of coalesced state, if one is waiting. */
   let coalescing: ReturnType<typeof setTimeout> | undefined;
@@ -372,18 +409,16 @@ export function createSession(options: SessionOptions): Session {
     direction: 'in' | 'out',
     line: string,
   ): NetworkState => {
-    const appended = [...current.rawLog, { at: now(), direction, line }];
-    return {
-      ...current,
-      rawLog:
-        appended.length > RAW_LOG_LIMIT
-          ? appended.slice(appended.length - RAW_LOG_LIMIT)
-          : appended,
-    };
+    rawSeq += 1;
+    const kept = current.rawLog;
+    const start = kept.length + 1 > RAW_LOG_LIMIT ? kept.length + 1 - RAW_LOG_LIMIT : 0;
+    const rawLog = kept.slice(start);
+    rawLog.push({ at: now(), direction, line, seq: rawSeq });
+    return { ...current, rawLog };
   };
 
-  /** Sends lines and records them in the raw log. */
-  const write = (lines: readonly string[]): void => {
+  /** Puts lines on the wire now and records them in the raw log. */
+  const transmit = (lines: readonly string[]): void => {
     if (lines.length === 0) {
       return;
     }
@@ -393,6 +428,91 @@ export function createSession(options: SessionOptions): Session {
       next = recordRaw(next, 'out', line);
     }
     publish(next);
+  };
+
+  const clearQueue = (): void => {
+    queue = [];
+    clearTimeout(drainTimer);
+    drainTimer = undefined;
+  };
+
+  /** Sends what the bucket allows from the queue, and waits for the rest. */
+  const drain = (): void => {
+    drainTimer = undefined;
+    if (destroyed || gate === undefined) {
+      return;
+    }
+    const ready: string[] = [];
+    while (queue.length > 0 && gate.take()) {
+      const line = queue.shift();
+      if (line !== undefined) {
+        ready.push(line);
+      }
+    }
+    try {
+      transmit(ready);
+    } catch {
+      // The connection went while these waited. They were meant for it, not
+      // for whichever one comes next.
+      clearQueue();
+      return;
+    }
+    scheduleDrain();
+  };
+
+  const scheduleDrain = (): void => {
+    if (gate === undefined || queue.length === 0 || drainTimer !== undefined) {
+      return;
+    }
+    drainTimer = setTimeout(drain, Math.max(gate.waitMs(), 1));
+  };
+
+  /** A line was refused for carrying a line break; the server tab says so. */
+  const reportRefused = (): void => {
+    const base = {
+      kind: 'error' as const,
+      at: now(),
+      fromServerTime: false,
+      source: undefined,
+      target: '',
+      text: 'Something was not sent because it contained a line break, which would have let part of it run as a separate command.',
+      account: undefined,
+      replyTo: undefined,
+      pending: false,
+      tags: new Map<string, string>(),
+    };
+    publish({
+      ...state,
+      // Numbered: two refusals in one second would otherwise share an id.
+      serverNotices: appendNotice(state.serverNotices, { ...base, id: `refused:${++refusals}` }),
+    });
+  };
+
+  /**
+   * Sends lines, paced so that a paste or a burst of answers cannot get the
+   * connection killed for flooding, and records them in the raw log.
+   *
+   * Registration, keepalive and `QUIT` go straight out. Everything else goes
+   * out immediately while the burst allows and waits its turn after that, in
+   * order. A line with a line break in it is never sent.
+   */
+  const write = (lines: readonly string[]): void => {
+    const immediate: string[] = [];
+    for (const line of lines) {
+      if (!isSendableLine(line)) {
+        reportRefused();
+        continue;
+      }
+      if (gate === undefined || isPriorityLine(line)) {
+        immediate.push(line);
+      } else if (queue.length === 0 && gate.take()) {
+        immediate.push(line);
+      } else {
+        queue.push(line);
+      }
+    }
+    transmit(immediate);
+    scheduleDrain();
   };
 
   const handleEffects = (effects: readonly Effect[]): void => {
@@ -718,6 +838,7 @@ export function createSession(options: SessionOptions): Session {
     // server we are no longer talking to about our friends. It starts again
     // when registration completes on the next connection.
     stopPolling();
+    clearQueue();
     // Batches do not survive a connection, and a half-open one would silently
     // absorb the first messages of the next.
     publish({
@@ -727,6 +848,7 @@ export function createSession(options: SessionOptions): Session {
       // How long we have been signed in is a fact about a connection, not about
       // a network. The next one starts the clock again.
       registeredAt: undefined,
+      ready: false,
       ownHost: undefined,
       batches: new Map(),
       channels: new Map(
@@ -836,7 +958,13 @@ export function createSession(options: SessionOptions): Session {
           // already sets this in `connect`, and republishing would discard the
           // `lastClose` it deliberately cleared.
           if (state.phase === 'registered' || state.phase === 'registering') {
-            publish({ ...state, phase: 'connecting', registeredAt: undefined, ownHost: undefined });
+            publish({
+              ...state,
+              phase: 'connecting',
+              registeredAt: undefined,
+              ready: false,
+              ownHost: undefined,
+            });
           }
           return;
         }
@@ -1029,7 +1157,9 @@ export function createSession(options: SessionOptions): Session {
     send: (line) => write([line]),
 
     sendMessage(target, text) {
-      for (const part of text.split('\n').filter((line) => line !== '')) {
+      // A carriage return is a line break too — pasted Windows text carries
+      // one before every newline, and an old Mac one instead of it.
+      for (const part of text.split(/\r\n|\r|\n/).filter((line) => line !== '')) {
         showOwn(target, optimistic(target, part, 'privmsg'));
         write([`PRIVMSG ${target} :${part}`]);
       }
@@ -1118,6 +1248,7 @@ export function createSession(options: SessionOptions): Session {
       stopLiveness?.();
       clearTimeout(coalescing);
       coalescing = undefined;
+      clearQueue();
       stopPolling();
       detach();
       states.clear();

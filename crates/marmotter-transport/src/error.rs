@@ -20,6 +20,9 @@ pub enum TransportError {
     ClientCertificate(String),
     /// The peer sent more than [`crate::MAX_LINE_BYTES`] without a newline.
     LineTooLong,
+    /// A line to send contained CR, LF or NUL, which would end it early and
+    /// let the rest be read as a second command. Refused, never sent.
+    InvalidLine,
     /// The connection has already been closed.
     Closed,
     /// The operation was cancelled by the user before it finished.
@@ -37,6 +40,7 @@ impl fmt::Display for TransportError {
                 write!(f, "the client certificate could not be used: {detail}")
             }
             Self::LineTooLong => write!(f, "the server sent an oversized line"),
+            Self::InvalidLine => write!(f, "the line contained a line break and was not sent"),
             Self::Closed => write!(f, "the connection is closed"),
             Self::Cancelled => write!(f, "the download was cancelled"),
         }
@@ -58,6 +62,7 @@ impl TransportError {
             Self::Tls(_) => "tls",
             Self::ClientCertificate(_) => "client-certificate",
             Self::LineTooLong => "line-too-long",
+            Self::InvalidLine => "invalid-line",
             Self::Closed => "closed",
             Self::Cancelled => "cancelled",
         }

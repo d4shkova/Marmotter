@@ -136,6 +136,43 @@ describe('nick collision', () => {
     };
     expect(nextNick(state, []).length).toBeLessThanOrEqual(9);
   });
+
+  // Appending and then truncating handed back the nick just refused, and the
+  // client and the server traded it until the connection was killed.
+  it('offers a new nick, not the refused one, when the refused one is at the limit', () => {
+    const base = registeredSession();
+    const limited = { ...base.state.support, maxNickLength: 9 };
+    let state = {
+      ...base.state,
+      phase: 'registering' as const,
+      nick: 'abcdefghi',
+      triedNicks: ['abcdefghi'],
+      support: limited,
+    };
+    const seen = new Set(['abcdefghi']);
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      const next = nextNick(state, []);
+      expect(next.length).toBeLessThanOrEqual(9);
+      expect(seen.has(next)).toBe(false);
+      seen.add(next);
+      state = { ...state, nick: next, triedNicks: [...state.triedNicks, next] };
+    }
+  });
+});
+
+describe('the end of the welcome message', () => {
+  it('starts the autojoins once per connection, not again for a typed /motd', () => {
+    const registered = registeredSession();
+    expect(registered.effects.filter((effect) => effect.kind === 'registered')).toHaveLength(1);
+
+    const again = feed(registered, [
+      ':irc.test 375 marmot :- irc.test Message of the Day -',
+      ':irc.test 372 marmot :- hello',
+      ':irc.test 376 marmot :End of /MOTD command.',
+    ]);
+    expect(again.effects.filter((effect) => effect.kind === 'registered')).toHaveLength(1);
+    expect(again.state.motd).toEqual(['- irc.test Message of the Day -', '- hello']);
+  });
 });
 
 describe('joining and the member list', () => {

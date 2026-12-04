@@ -438,3 +438,18 @@ describe('chooseAdvertisedAddress', () => {
     });
   });
 });
+
+describe('filenames Windows would misread', () => {
+  it('prefixes a device name, with or without an extension', () => {
+    expect(sanitizeDccFilename('CON')).toBe('_CON');
+    expect(sanitizeDccFilename('nul.txt')).toBe('_nul.txt');
+    expect(sanitizeDccFilename('com1.tar.gz')).toBe('_com1.tar.gz');
+    expect(sanitizeDccFilename('console.log')).toBe('console.log');
+    expect(sanitizeDccFilename('com10')).toBe('com10');
+  });
+
+  it('drops trailing dots and spaces', () => {
+    expect(sanitizeDccFilename('movie.mkv. . ')).toBe('movie.mkv');
+    expect(sanitizeDccFilename('...')).toBe('download');
+  });
+});
