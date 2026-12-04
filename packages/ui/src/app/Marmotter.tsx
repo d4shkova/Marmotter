@@ -83,6 +83,7 @@ import {
   type SearchScope,
 } from './MessageSearch.js';
 import { RawLog } from './RawLog.js';
+import { usePacedNetworks } from './use-paced-networks.js';
 import { PeoplePanel } from './PeoplePanel.js';
 import { Settings } from './Settings.js';
 import { LogSearch } from './LogSearch.js';
@@ -409,7 +410,7 @@ export function Marmotter({
   resizeWindow,
   onConnectionsChanged,
 }: MarmotterProps): ReactNode {
-  const registry = useNetworks();
+  const registry = usePacedNetworks();
   // Deliberately not `useView()`: that subscribes to every field, and the list
   // of offered files changes on every catalogue line a serving bot posts and
   // every megabyte of every download. Reading it here made each of those a
@@ -981,7 +982,7 @@ export function Marmotter({
     store: logs,
     policyFor,
     isChannelTarget: (networkId, target) => {
-      const support = registry.networks.get(networkId)?.support;
+      const support = useNetworks.getState().networks.get(networkId)?.support;
       return support !== undefined && isChannel(target, support);
     },
     onError: logError,
@@ -1089,11 +1090,15 @@ export function Marmotter({
 
   // A change to what strangers may ask takes effect now, not at the next
   // reconnect — somebody who switches off answering VERSION means this one.
+  //
+  // Keyed on which networks exist rather than on their state, which changes
+  // with every line that arrives.
+  const networkIds = networks.map((state) => state.id).join(' ');
   useEffect(() => {
-    for (const state of networks) {
-      registry.sessionOf(state.id)?.setCtcpPolicy(view.ctcp);
+    for (const id of networkIds.split(' ')) {
+      registry.sessionOf(id)?.setCtcpPolicy(view.ctcp);
     }
-  }, [view.ctcp, networks, registry]);
+  }, [view.ctcp, networkIds, registry]);
 
   // Unread, highlight, and notification tracking. Watching the tail of each
   // buffer rather than every message keeps this out of the reducer, where a
@@ -1366,7 +1371,7 @@ export function Marmotter({
   // than only writing the profile back. A network that was connected reconnects
   // on the new settings; one that was not stays as it was, on them.
   const saveNetwork = (profile: NetworkProfile): void => {
-    const live = registry.networks.get(profile.id)?.phase !== 'disconnected';
+    const live = useNetworks.getState().networks.get(profile.id)?.phase !== 'disconnected';
     // Registering the session writes the profile back with it, so there is
     // nothing to save separately.
     startSession(profile, { connect: live });
@@ -1808,13 +1813,10 @@ export function Marmotter({
   );
 
   // The folded-nick key a pending request lives under.
-  const pendingKey = useCallback(
-    (networkId: string, nick: string): string => {
-      const mapping = registry.networks.get(networkId)?.support.caseMapping;
-      return `${networkId} ${mapping === undefined ? nick.toLowerCase() : fold(nick, mapping)}`;
-    },
-    [registry],
-  );
+  const pendingKey = useCallback((networkId: string, nick: string): string => {
+    const mapping = useNetworks.getState().networks.get(networkId)?.support.caseMapping;
+    return `${networkId} ${mapping === undefined ? nick.toLowerCase() : fold(nick, mapping)}`;
+  }, []);
 
   // Fetching one direct DCC transfer into the chosen folder, updating a given
   // row as it goes. The optimistic status flips to downloading at once and
@@ -2044,7 +2046,7 @@ export function Marmotter({
       // the sender needs. Usually a hostname rather than an address, so it is
       // looked up first; a cloak cannot be, and is left for
       // `chooseAdvertisedAddress` to pass over.
-      const ownHost = registry.networks.get(source.networkId)?.ownHost;
+      const ownHost = useNetworks.getState().networks.get(source.networkId)?.ownHost;
       const needsLookup =
         useView.getState().userOptions.dccAddress === undefined &&
         ownHost !== undefined &&
@@ -2953,7 +2955,7 @@ export function Marmotter({
       const match = /^PRIVMSG\s+([^\s,]+)\s+:(.*)$/is.exec(line);
       const nick = match?.[1];
       const body = match?.[2];
-      const support = registry.networks.get(networkId)?.support;
+      const support = useNetworks.getState().networks.get(networkId)?.support;
       if (nick === undefined || body === undefined || support === undefined) {
         return;
       }
@@ -2967,7 +2969,7 @@ export function Marmotter({
         notePackRequest(networkId, nick, pack);
       }
     },
-    [notePackRequest, registry],
+    [notePackRequest],
   );
 
   /**
@@ -3016,9 +3018,15 @@ export function Marmotter({
       // Bots on most packlist networks refuse anyone who is not in one of their
       // channels — the single most common reason a request is answered with
       // silence — so a link that names one joins it before asking.
+      //
+      // Channels are keyed by their folded name, so the link's spelling has to
+      // be folded the same way before it can be found; looked up as written, a
+      // channel already joined under other capitals was joined again.
+      const linkedState = useNetworks.getState().networks.get(networkId);
       if (
         request.channel !== undefined &&
-        registry.networks.get(networkId)?.channels.get(request.channel) === undefined
+        linkedState?.channels.get(fold(request.channel, linkedState.support.caseMapping))
+          ?.joined !== true
       ) {
         session.join(request.channel);
       }
@@ -3078,7 +3086,7 @@ export function Marmotter({
   // request past the wait — only once signed in, since before that there is
   // nobody to ask.
   const askForList = (networkId: string, pattern?: string, force = false): void => {
-    const state = registry.networks.get(networkId);
+    const state = useNetworks.getState().networks.get(networkId);
     const readiness = listReadiness(state ?? { registeredAt: undefined });
     if (!readiness.ready && !force) {
       toast(
@@ -3256,7 +3264,7 @@ export function Marmotter({
     isAutojoined(
       registry.profiles.get(networkId)?.autojoin ?? [],
       target,
-      registry.networks.get(networkId)?.support.caseMapping,
+      useNetworks.getState().networks.get(networkId)?.support.caseMapping,
     );
 
   /**

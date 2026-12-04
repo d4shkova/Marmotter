@@ -1,6 +1,7 @@
 import { makeSource } from '@marmotter/protocol';
 import { describe, expect, it } from 'vitest';
 import {
+  appendNotice,
   derivedId,
   hasGap,
   insertMessage,
@@ -293,5 +294,68 @@ describe('filtering out a muted person', () => {
   it('keeps lines with no sender, which are the server’s', () => {
     const messages = [message({ id: 'a', at: at('2026-08-02T09:00:00.000Z'), source: undefined })];
     expect(withoutIgnored(messages, () => true)).toHaveLength(1);
+  });
+});
+
+describe('the duplicate check behind insertMessage', () => {
+  it('still merges a copy that arrives after many newer lines', () => {
+    let messages: readonly Message[] = [];
+    for (let index = 0; index < 50; index += 1) {
+      messages = insertMessage(
+        messages,
+        message({ id: `m${index}`, at: new Date(Date.UTC(2026, 0, 1, 0, 0, index)) }),
+      );
+    }
+    const copy = message({
+      id: 'm3',
+      at: new Date(Date.UTC(2026, 0, 1, 0, 0, 3)),
+      account: 'tamsin',
+    });
+    const merged = insertMessage(messages, copy);
+    expect(merged).toHaveLength(50);
+    expect(merged[3]?.account).toBe('tamsin');
+  });
+
+  it('is not fooled by an older buffer restored after newer ones were built from it', () => {
+    const older = buffer(['a', '2026-01-01T00:00:00Z']);
+    const newer = insertMessage(older, message({ id: 'b', at: at('2026-01-01T00:00:01Z') }));
+    expect(newer).toHaveLength(2);
+    // The older buffer never held `b`, so it is added rather than "merged".
+    const again = insertMessage(older, message({ id: 'b', at: at('2026-01-01T00:00:01Z') }));
+    expect(again.map((entry) => entry.id)).toEqual(['a', 'b']);
+  });
+
+  it('keeps working past the point where its index is rebuilt', () => {
+    let messages: readonly Message[] = [];
+    for (let index = 0; index < 25; index += 1) {
+      messages = insertMessage(
+        messages,
+        message({ id: `m${index}`, at: new Date(Date.UTC(2026, 0, 1, 0, 0, index)) }),
+        5,
+      );
+    }
+    expect(messages.map((entry) => entry.id)).toEqual(['m20', 'm21', 'm22', 'm23', 'm24']);
+    const dup = insertMessage(
+      messages,
+      message({ id: 'm24', at: new Date(Date.UTC(2026, 0, 1, 0, 0, 24)) }),
+      5,
+    );
+    expect(dup).toHaveLength(5);
+  });
+});
+
+describe('the server tab', () => {
+  it('keeps only the newest lines', () => {
+    let notices: readonly Message[] = [];
+    for (let index = 0; index < 12; index += 1) {
+      notices = appendNotice(
+        notices,
+        message({ id: `n${index}`, at: at('2026-01-01T00:00:00Z') }),
+        10,
+      );
+    }
+    expect(notices).toHaveLength(10);
+    expect(notices[0]?.id).toBe('n2');
+    expect(notices.at(-1)?.id).toBe('n11');
   });
 });

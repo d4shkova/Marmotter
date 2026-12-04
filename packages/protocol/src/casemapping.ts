@@ -30,14 +30,21 @@ export function parseCaseMapping(value: string): CaseMapping {
   return KNOWN.includes(lowered as CaseMapping) ? (lowered as CaseMapping) : DEFAULT_CASEMAPPING;
 }
 
+/**
+ * The characters each mapping folds. Each folds to the character 0x20 above
+ * it: `A`→`a`, and under `rfc1459` `[`→`{`, `\`→`|`, `]`→`}`, `^`→`~`.
+ */
+const FOLDED: Readonly<Record<CaseMapping, RegExp>> = {
+  ascii: /[A-Z]/g,
+  rfc1459: /[A-Z[\\\]^]/g,
+  'rfc1459-strict': /[A-Z[\\\]]/g,
+};
+
+const lower = (char: string): string => String.fromCharCode(char.charCodeAt(0) + 0x20);
+
 /** Folds ASCII `A`–`Z` only. */
 function foldAscii(value: string): string {
-  let out = '';
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    out += code >= 0x41 && code <= 0x5a ? String.fromCharCode(code + 0x20) : value[i];
-  }
-  return out;
+  return value.replace(FOLDED.ascii, lower);
 }
 
 /**
@@ -46,27 +53,13 @@ function foldAscii(value: string): string {
  * The result is only meaningful as a map key or for equality against another
  * folded string. It is never displayed: the user sees the name as the server
  * sent it.
+ *
+ * Runs on every channel and member lookup, so it is a single regular
+ * expression pass, which hands back the very same string when nothing in it
+ * needs folding — the common case, since most names are already lowercase.
  */
 export function fold(value: string, mapping: CaseMapping): string {
-  if (mapping === 'ascii') {
-    return foldAscii(value);
-  }
-
-  // `rfc1459` folds `[]\^` onto `{}|~`; `rfc1459-strict` leaves `^`/`~` alone.
-  const extra = mapping === 'rfc1459' ? 0x5e : 0x5d;
-
-  let out = '';
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code >= 0x41 && code <= 0x5a) {
-      out += String.fromCharCode(code + 0x20);
-    } else if (code >= 0x5b && code <= extra) {
-      out += String.fromCharCode(code + 0x20);
-    } else {
-      out += value[i];
-    }
-  }
-  return out;
+  return value.replace(FOLDED[mapping], lower);
 }
 
 /** Whether two names refer to the same target under the given mapping. */

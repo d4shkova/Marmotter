@@ -56,7 +56,7 @@ import {
 import { completeHistoryBatch, historyAnchorTime } from './history.js';
 import { type IgnoreChannel, findIgnore, hostmaskOf } from './ignore.js';
 import { getMember, removeMember, renameMember, upsertMember } from './members.js';
-import { derivedId, insertMessage, reconcileEcho, timestampOf } from './messages.js';
+import { appendNotice, derivedId, insertMessage, reconcileEcho, timestampOf } from './messages.js';
 import {
   CHANNEL_LIST_LIMIT,
   type ChannelState,
@@ -83,6 +83,13 @@ export interface ReduceContext {
    * from state because it is a preference, not something the network told us.
    */
   readonly ctcp?: CtcpPolicy;
+  /**
+   * Asked before each automatic CTCP answer, which goes out only on `true`.
+   *
+   * The session's rate limit, so a burst of requests aimed at a channel is not
+   * answered into an "Excess Flood" disconnect. Omitted means always.
+   */
+  readonly allowCtcpReply?: () => boolean;
   /** Injected so tests are deterministic. */
   readonly now?: () => Date;
 }
@@ -201,6 +208,7 @@ export function initialNetworkState(id: string, name: string, nick: string): Net
     caps: INITIAL_CAP_STATE,
     serverName: '',
     registeredAt: undefined,
+    ready: false,
     ownHost: undefined,
     channelCount: undefined,
     motd: [],
@@ -229,6 +237,7 @@ export function startRegistration(
     state: {
       ...state,
       phase: 'registering',
+      ready: false,
       caps,
       nick: identity.nick,
       triedNicks: [identity.nick],
@@ -688,7 +697,10 @@ function applyMessage(state: NetworkState, msg: IrcMessage, context: ReduceConte
         serverNotices:
           text === ''
             ? state.serverNotices
-            : [...state.serverNotices, buildMessage(msg, { kind: 'error', target: '', text }, now)],
+            : appendNotice(
+                state.serverNotices,
+                buildMessage(msg, { kind: 'error', target: '', text }, now),
+              ),
       });
     }
 
@@ -1027,7 +1039,7 @@ function applyMessage(state: NetworkState, msg: IrcMessage, context: ReduceConte
               now,
             );
             return result(
-              { ...state, serverNotices: [...state.serverNotices, notice] },
+              { ...state, serverNotices: appendNotice(state.serverNotices, notice) },
               [],
               [
                 {
@@ -1062,7 +1074,9 @@ function applyMessage(state: NetworkState, msg: IrcMessage, context: ReduceConte
         }
 
         const policy = context.ctcp ?? DEFAULT_CTCP_POLICY;
-        const answer = msg.command === 'PRIVMSG' ? ctcpReply(ctcp, policy, now()) : undefined;
+        const candidate = msg.command === 'PRIVMSG' ? ctcpReply(ctcp, policy, now()) : undefined;
+        const answer =
+          candidate !== undefined && (context.allowCtcpReply?.() ?? true) ? candidate : undefined;
 
         const notice = buildMessage(
           msg,
@@ -1090,7 +1104,7 @@ function applyMessage(state: NetworkState, msg: IrcMessage, context: ReduceConte
         return result(
           {
             ...state,
-            serverNotices: [...state.serverNotices, notice],
+            serverNotices: appendNotice(state.serverNotices, notice),
             ctcpVersions: versions,
           },
           answer === undefined ? [] : [`NOTICE ${sender} :${encodeCtcp(...splitReply(answer))}`],
@@ -1109,10 +1123,10 @@ function applyMessage(state: NetworkState, msg: IrcMessage, context: ReduceConte
       ) {
         return result({
           ...state,
-          serverNotices: [
-            ...state.serverNotices,
+          serverNotices: appendNotice(
+            state.serverNotices,
             buildMessage(msg, { kind: 'server', target: '', text: body }, now),
-          ],
+          ),
         });
       }
 
@@ -1197,7 +1211,7 @@ function applyMessage(state: NetworkState, msg: IrcMessage, context: ReduceConte
 
       return result({
         ...state,
-        serverNotices: [...state.serverNotices, message],
+        serverNotices: appendNotice(state.serverNotices, message),
         invites:
           forUs && !already && channelName !== ''
             ? [...state.invites, { channel: channelName, from, at: now() }]
@@ -1256,7 +1270,7 @@ function applyMessage(state: NetworkState, msg: IrcMessage, context: ReduceConte
         },
         now,
       );
-      return result({ ...state, serverNotices: [...state.serverNotices, message] });
+      return result({ ...state, serverNotices: appendNotice(state.serverNotices, message) });
     }
 
     default:
@@ -1306,10 +1320,10 @@ function reduceNumeric(
       return result({
         ...state,
         ...(Number.isInteger(counted) ? { channelCount: counted } : {}),
-        serverNotices: [
-          ...state.serverNotices,
+        serverNotices: appendNotice(
+          state.serverNotices,
           buildMessage(msg, { kind: 'server', target: '', text: event.text }, now),
-        ],
+        ),
       });
     }
 
@@ -1325,8 +1339,14 @@ function reduceNumeric(
       // The end marker is not part of the MOTD: it is the server saying the
       // message finished, and putting "End of /MOTD command." inside the
       // collapsed item would be showing the user a protocol detail.
+      //
+      // Only once per connection: a later `/motd` ends the same way, and must
+      // not rejoin channels or sign in again.
+      if (state.ready) {
+        return result(state);
+      }
       return {
-        state: { ...state, phase: 'registered' },
+        state: { ...state, phase: 'registered', ready: true },
         send: [],
         effects: [{ kind: 'registered' }],
       };
@@ -1653,8 +1673,8 @@ function reduceNumeric(
             ...state,
             nick: next,
             triedNicks: [...state.triedNicks, next],
-            serverNotices: [
-              ...state.serverNotices,
+            serverNotices: appendNotice(
+              state.serverNotices,
               buildMessage(
                 msg,
                 {
@@ -1664,7 +1684,7 @@ function reduceNumeric(
                 },
                 now,
               ),
-            ],
+            ),
           },
           send: [`NICK ${next}`],
           effects: [],
@@ -1691,10 +1711,10 @@ function reduceNumeric(
       return result(
         {
           ...state,
-          serverNotices: [
-            ...state.serverNotices,
+          serverNotices: appendNotice(
+            state.serverNotices,
             buildMessage(msg, { kind: 'error', target: '', text: event.report.message }, now),
-          ],
+          ),
         },
         [],
         channelError,
@@ -1722,11 +1742,27 @@ export function nextNick(state: NetworkState, altNicks: readonly string[]): stri
     }
   }
 
-  let candidate = `${state.nick}_`;
-  const limit = state.support.maxNickLength ?? 30;
-  while (tried.has(fold(candidate, mapping))) {
-    candidate = `${candidate}_`;
+  // Underscores are appended to the base, and when that would run past the
+  // length limit the base is shortened instead, so the result always fits and
+  // is always a nick not yet refused. Truncating after appending — as this once
+  // did — handed back the nick that had just been refused, and the server and
+  // the client then traded it back and forth until the connection was killed.
+  const limit = Math.max(1, state.support.maxNickLength ?? 30);
+  const base = state.nick;
+  for (let count = 1; count <= limit; count += 1) {
+    const stem = base.slice(0, Math.max(1, limit - count));
+    const candidate = `${stem}${'_'.repeat(count)}`;
+    if (candidate.length <= limit && !tried.has(fold(candidate, mapping))) {
+      return candidate;
+    }
   }
-  // Truncate rather than send a nick the server will refuse for length.
-  return candidate.length > limit ? candidate.slice(0, limit) : candidate;
+
+  // Every underscore variant is taken; a numeric suffix is still a nick.
+  for (let count = 1; ; count += 1) {
+    const suffix = String(count);
+    const candidate = `${base.slice(0, Math.max(1, limit - suffix.length))}${suffix}`;
+    if (!tried.has(fold(candidate, mapping))) {
+      return candidate;
+    }
+  }
 }

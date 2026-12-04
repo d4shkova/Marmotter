@@ -252,6 +252,16 @@ export interface NetworkState {
    */
   readonly registeredAt: Date | undefined;
   /**
+   * Whether this connection's sign-in has run to completion — the end of the
+   * MOTD, or the server saying it has none.
+   *
+   * Separate from the phase, which turns `registered` at the welcome line. The
+   * MOTD end is what autojoins wait for, and it can arrive again later when
+   * somebody types `/motd`; without this, that re-ran every autojoin, every
+   * connect command and the NickServ sign-in.
+   */
+  readonly ready: boolean;
+  /**
    * The host the server sees us connecting from, once it has said.
    *
    * Asked for with `USERHOST` on sign-in and corrected from anything the server
@@ -386,6 +396,14 @@ export interface RawLine {
   readonly at: Date;
   readonly direction: 'in' | 'out';
   readonly line: string;
+  /**
+   * Position in the session's whole stream, counting lines already trimmed.
+   *
+   * The identity the raw log renders rows by. Lines repeat verbatim, and their
+   * index in the kept window shifts by one with every line once it is full, so
+   * keyed by index every row on screen changed on every line that arrived.
+   */
+  readonly seq?: number;
 }
 
 /** How many raw lines to keep. The raw log is a debugging aid, not a record. */
@@ -393,6 +411,13 @@ export const RAW_LOG_LIMIT = 2_000;
 
 /** How many messages to keep per target before dropping the oldest. */
 export const MESSAGE_LIMIT = 10_000;
+
+/**
+ * Lines kept on a network's own tab. Every other buffer had a ceiling and this
+ * one did not, so a long session with a busy bot or operator notices grew it
+ * for as long as the client stayed open.
+ */
+export const SERVER_NOTICE_LIMIT = 1_000;
 
 export const emptyChannel = (name: string): ChannelState => ({
   name,

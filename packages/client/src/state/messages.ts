@@ -15,7 +15,7 @@
  */
 
 import type { Tags } from '@marmotter/protocol';
-import { MESSAGE_LIMIT, type Message } from './types.js';
+import { MESSAGE_LIMIT, SERVER_NOTICE_LIMIT, type Message } from './types.js';
 
 /**
  * A stable ID for a message that has no `msgid`.
@@ -83,7 +83,12 @@ export function insertMessage(
   message: Message,
   limit = MESSAGE_LIMIT,
 ): readonly Message[] {
-  const existingIndex = messages.findIndex((candidate) => candidate.id === message.id);
+  const ids = idsOf(messages);
+  // Only searched for when the id may be there: a new message — nearly every
+  // message — no longer costs a scan of the whole buffer to prove it is new.
+  const existingIndex = ids.has(message.id)
+    ? messages.findIndex((candidate) => candidate.id === message.id)
+    : -1;
 
   if (existingIndex !== -1) {
     const existing = messages[existingIndex];
@@ -98,6 +103,7 @@ export function insertMessage(
     const merged: Message = { ...existing, ...definedOnly(message), pending: false };
     const next = [...messages];
     next[existingIndex] = merged;
+    knownIds.set(next, ids);
     return next;
   }
 
@@ -105,7 +111,12 @@ export function insertMessage(
   const last = messages[messages.length - 1];
   if (last === undefined || last.at.getTime() <= message.at.getTime()) {
     const appended = [...messages, message];
-    return appended.length > limit ? appended.slice(appended.length - limit) : appended;
+    return remember(
+      appended.length > limit ? appended.slice(appended.length - limit) : appended,
+      ids,
+      message.id,
+      limit,
+    );
   }
 
   // Out of order, which history backfill makes routine. Binary search rather
@@ -124,7 +135,47 @@ export function insertMessage(
   }
 
   const next = [...messages.slice(0, low), message, ...messages.slice(low)];
-  return next.length > limit ? next.slice(next.length - limit) : next;
+  return remember(
+    next.length > limit ? next.slice(next.length - limit) : next,
+    ids,
+    message.id,
+    limit,
+  );
+}
+
+/**
+ * Every id each buffer might hold.
+ *
+ * A superset rather than an exact index: buffers are immutable and each new one
+ * is derived from the last, so one set is shared down that line and only ever
+ * grows — which keeps it true of every buffer in the line, including an older
+ * one a muted event restores. A hit is confirmed against the buffer itself; a
+ * miss is proof. Rebuilt once it outgrows the buffer it serves by double.
+ */
+const knownIds = new WeakMap<readonly Message[], Set<string>>();
+
+function idsOf(messages: readonly Message[]): Set<string> {
+  let ids = knownIds.get(messages);
+  if (ids === undefined) {
+    ids = new Set(messages.map((entry) => entry.id));
+    knownIds.set(messages, ids);
+  }
+  return ids;
+}
+
+function remember(
+  next: readonly Message[],
+  ids: Set<string>,
+  id: string,
+  limit: number,
+): readonly Message[] {
+  if (ids.size >= limit * 2) {
+    knownIds.set(next, new Set(next.map((entry) => entry.id)));
+  } else {
+    ids.add(id);
+    knownIds.set(next, ids);
+  }
+  return next;
 }
 
 /**
@@ -194,4 +245,16 @@ export function withoutIgnored(
     const nick = message.source?.nick;
     return nick === undefined || !isIgnored(nick);
   });
+}
+
+/** Adds a line to the server tab, keeping only the newest {@link SERVER_NOTICE_LIMIT}. */
+export function appendNotice(
+  notices: readonly Message[],
+  notice: Message,
+  limit = SERVER_NOTICE_LIMIT,
+): readonly Message[] {
+  const start = notices.length + 1 > limit ? notices.length + 1 - limit : 0;
+  const next = notices.slice(start);
+  next.push(notice);
+  return next;
 }
